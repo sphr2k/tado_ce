@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 import logging
+from statistics import median
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -16,8 +18,14 @@ from .const import (
     DEVICE_OFFSET_MIN,
     SMART_VALVE_CLOUD_RATE_LIMIT,
     SMART_VALVE_DEBOUNCE_WINDOW,
+    SVC_OFFSET_FAST_CHANGE,
     SVC_OFFSET_MAX_STEP,
     SVC_OFFSET_MIN_CHANGE,
+    SVC_OFFSET_SENSOR_MAX_SPAN,
+    SVC_OFFSET_SENSOR_WINDOW,
+    SVC_OFFSET_SETTLE_MAX,
+    SVC_OFFSET_SLOW_INTERVAL,
+    SVC_OFFSET_TARGET_MARGIN,
     SVC_OFFSET_TRV_EPSILON,
     SVC_OFFSET_WRITE_INTERVAL,
 )
@@ -36,8 +44,6 @@ from .zone_signals import fresher_than
 _LOGGER = logging.getLogger(__name__)
 
 _EXTERNAL_WRITE_PAUSE: float = SMART_VALVE_CLOUD_RATE_LIMIT
-# Beyond this distance from the target, in Celsius, a corrected reading would not change what the valve does.
-_TARGET_FAR_MARGIN: float = 2.0
 
 
 @dataclass
@@ -51,6 +57,8 @@ class OffsetSyncRuntime:
     zone_fetch_at_last_write: datetime | None = None
     # inside_temperature at the last write; a newer epoch alone doesn't prove this zone's reading refreshed.
     inside_temp_at_last_write: float | None = None
+    # (monotonic time, value) of recent external readings, for the median and the disturbance check.
+    external_samples: deque[tuple[float, float]] = field(default_factory=deque)
     unsub_external_sensors: list[CALLBACK_TYPE] = field(default_factory=list)
     # Set by _stop() (deactivate or discard) so late sensor callbacks and queued debounces do nothing.
     deactivated: bool = False
@@ -143,7 +151,7 @@ class OffsetSyncController:
         if target is None:
             return False
         low, high = sorted((inside_temperature, external_temp))
-        return low >= target + _TARGET_FAR_MARGIN or high <= target - _TARGET_FAR_MARGIN
+        return low >= target + SVC_OFFSET_TARGET_MARGIN or high <= target - SVC_OFFSET_TARGET_MARGIN
 
     def _log_decision(self, trigger: str, outcome: str, **fields: Any) -> None:
         if not _LOGGER.isEnabledFor(logging.DEBUG):
@@ -158,12 +166,23 @@ class OffsetSyncController:
                 parts.append(f"{key}={value}")
         _LOGGER.debug("Offset Sync decision: %s", " ".join(parts))
 
-    def is_rate_limited(self) -> bool:
-        """Return True while the last offset write is still inside the cloud rate-limit window."""
+    def is_rate_limited(self, change: float) -> bool:
+        """Return True while a write must wait: briefly for a large change, much longer for a small one, since each write can move the valve."""
         last_ts = self._runtime.last_offset_write_ts
         if last_ts is None:
             return False
-        return (time.monotonic() - last_ts) < SVC_OFFSET_WRITE_INTERVAL
+        interval = SVC_OFFSET_WRITE_INTERVAL if change >= SVC_OFFSET_FAST_CHANGE else SVC_OFFSET_SLOW_INTERVAL
+        return (time.monotonic() - last_ts) < interval
+
+    def add_external_sample(self, value: float) -> tuple[float, float]:
+        """Record an external reading and return the median and the span of the recent window."""
+        now = time.monotonic()
+        samples = self._runtime.external_samples
+        samples.append((now, value))
+        while samples[0][0] < now - SVC_OFFSET_SENSOR_WINDOW:
+            samples.popleft()
+        values = [v for _, v in samples]
+        return median(values), max(values) - min(values)
 
     def is_paused(self) -> bool:
         """Return True when a manual-override pause window is in effect."""
@@ -179,7 +198,14 @@ class OffsetSyncController:
             return False
 
         last_seen = self._runtime.inside_temp_at_last_write
-        if last_seen is not None and abs(inside_temperature - last_seen) < SVC_OFFSET_TRV_EPSILON:
+        last_ts = self._runtime.last_offset_write_ts
+        # An equal reading long after the write is a coincidence, not a stale value.
+        if (
+            last_seen is not None
+            and last_ts is not None
+            and time.monotonic() - last_ts < SVC_OFFSET_SETTLE_MAX
+            and abs(inside_temperature - last_seen) < SVC_OFFSET_TRV_EPSILON
+        ):
             return True
 
         current = self._coordinator.last_zone_fetch_ts()
@@ -287,6 +313,7 @@ class OffsetSyncController:
                 power=power, target=target, trv=inside_temperature,
             )
             return
+        external_temp, external_span = self.add_external_sample(external_temp)
 
         # Physics and the write decision must use the same offset, so prefer last_written_offset and use the drift cache only before the first write.
         cached_offset = self._read_cached_offset()
@@ -300,6 +327,14 @@ class OffsetSyncController:
             self._log_decision(
                 trigger, outcome="skip_paused",
                 power=power, target=target, ext=external_temp,
+                trv=inside_temperature, current_offset=physics_offset,
+            )
+            return
+
+        if external_span > SVC_OFFSET_SENSOR_MAX_SPAN:
+            self._log_decision(
+                trigger, outcome="skip_external_unstable",
+                power=power, target=target, ext=external_temp, span=external_span,
                 trv=inside_temperature, current_offset=physics_offset,
             )
             return
@@ -355,7 +390,7 @@ class OffsetSyncController:
             )
             return
 
-        if self.is_rate_limited():
+        if self.is_rate_limited(round(abs(desired_offset - effective_current), 6)):
             self._log_decision(
                 trigger, outcome="eval_rate_limited",
                 power=power, target=target, ext=external_temp,
@@ -751,10 +786,9 @@ class OffsetSyncController:
         )
 
     def _effective_min_change(self) -> float:
-        """Use the faster profile for the beta.3 default, preserving larger thresholds."""
+        """Return the configured write threshold."""
         config = self._zcm.get_zone_config(self._zone_id)
-        configured = float(config.get("svc_offset_min_change", SVC_OFFSET_MIN_CHANGE))
-        return 0.3 if configured == SVC_OFFSET_MIN_CHANGE else configured
+        return float(config.get("svc_offset_min_change", SVC_OFFSET_MIN_CHANGE))
 
     def _trv_temperatures(self) -> tuple[float | None, float | None]:
         """Return the cloud reading and an estimate before offset correction, in Celsius."""
@@ -787,7 +821,8 @@ class OffsetSyncController:
             "trv_raw_temperature": raw,
             "offset_sync_min_change": self._effective_min_change(),
             "offset_sync_max_step": max(SVC_OFFSET_MAX_STEP, self._effective_min_change()),
-            "offset_sync_interval_s": SVC_OFFSET_WRITE_INTERVAL,
+            "offset_sync_interval_s": SVC_OFFSET_SLOW_INTERVAL,
+            "offset_sync_fast_change": SVC_OFFSET_FAST_CHANGE,
             "valve_control_active": active,
             "valve_control_mode": "offset_sync",
         }

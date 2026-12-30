@@ -265,6 +265,16 @@ SVC_OFFSET_MIN_CHANGE_MAX: Final[float] = 3.0  # °C
 
 # Caps one write because inside_temperature can be momentarily unreliable while a zone is off.
 SVC_OFFSET_WRITE_INTERVAL: Final[float] = 120.0  # seconds, Offset Sync only
+# Every write can move the valve, so a change below SVC_OFFSET_FAST_CHANGE waits for the slow interval.
+SVC_OFFSET_FAST_CHANGE: Final[float] = 1.0  # °C
+SVC_OFFSET_SLOW_INTERVAL: Final[float] = 1200.0  # seconds
+# A reading equal to the one at the last write counts as stale only this long.
+SVC_OFFSET_SETTLE_MAX: Final[float] = 300.0  # seconds
+# With both readings this far on the same side of the target, a correction changes nothing.
+SVC_OFFSET_TARGET_MARGIN: Final[float] = 2.0  # °C
+# The external reading is the median of this window; a wider span means the sensor was touched or disturbed.
+SVC_OFFSET_SENSOR_WINDOW: Final[float] = 600.0  # seconds
+SVC_OFFSET_SENSOR_MAX_SPAN: Final[float] = 0.8  # °C
 SVC_OFFSET_MAX_STEP: Final[float] = 2.0  # °C
 
 # The API reports temperature to 0.1°C, so a smaller difference is no change.
