@@ -19,6 +19,7 @@ from .const import (
     SVC_OFFSET_MAX_STEP,
     SVC_OFFSET_MIN_CHANGE,
     SVC_OFFSET_TRV_EPSILON,
+    SVC_OFFSET_WRITE_INTERVAL,
 )
 
 if TYPE_CHECKING:
@@ -132,7 +133,7 @@ class OffsetSyncController:
         min_change: float = SVC_OFFSET_MIN_CHANGE,
     ) -> bool:
         """Return True when the desired offset differs enough to warrant a write."""
-        return abs(desired_offset - current_offset) >= min_change
+        return round(abs(desired_offset - current_offset), 6) >= min_change
 
     def _log_decision(self, trigger: str, outcome: str, **fields: Any) -> None:
         if not _LOGGER.isEnabledFor(logging.DEBUG):
@@ -152,7 +153,7 @@ class OffsetSyncController:
         last_ts = self._runtime.last_offset_write_ts
         if last_ts is None:
             return False
-        return (time.monotonic() - last_ts) < SMART_VALVE_CLOUD_RATE_LIMIT
+        return (time.monotonic() - last_ts) < SVC_OFFSET_WRITE_INTERVAL
 
     def is_paused(self) -> bool:
         """Return True when a manual-override pause window is in effect."""
@@ -293,8 +294,7 @@ class OffsetSyncController:
             )
             return
 
-        zone_config = self._zcm.get_zone_config(self._zone_id)
-        min_change = float(zone_config.get("svc_offset_min_change", SVC_OFFSET_MIN_CHANGE))
+        min_change = self._effective_min_change()
         # Never smaller than min_change, or should_write's threshold becomes unreachable.
         max_step = max(SVC_OFFSET_MAX_STEP, min_change)
 
@@ -732,6 +732,29 @@ class OffsetSyncController:
             ),
         )
 
+    def _effective_min_change(self) -> float:
+        """Use the faster profile for the beta.3 default, preserving larger thresholds."""
+        config = self._zcm.get_zone_config(self._zone_id)
+        configured = float(config.get("svc_offset_min_change", SVC_OFFSET_MIN_CHANGE))
+        return 0.3 if configured == SVC_OFFSET_MIN_CHANGE else configured
+
+    def _trv_temperatures(self) -> tuple[float | None, float | None]:
+        """Return the cloud reading and an estimate before offset correction, in Celsius."""
+        from .helpers import get_zone_state_for_control, is_reading_withheld
+
+        zone = get_zone_state_for_control(self._coordinator, self._zone_id)
+        if not zone or is_reading_withheld(self._coordinator.data, self._zone_id, "insideTemperature"):
+            return None, None
+        try:
+            reported = float(zone["sensorDataPoints"]["insideTemperature"]["celsius"])
+        except (KeyError, TypeError, ValueError):
+            return None, None
+        offset = self._runtime.last_written_offset
+        # A new offset and an old temperature do not form a valid pair.
+        if offset is None or self._offset_load_pending or self.is_paused() or self.is_settling(reported):
+            return reported, None
+        return reported, round(reported - offset, 2)
+
     def get_attributes(self) -> dict[str, Any]:
         """Return attributes for the climate entity's extra_state_attributes."""
         # Nothing is written before a real zone fetch, so a restored controller is not reported as active yet.
@@ -740,7 +763,13 @@ class OffsetSyncController:
             and not self.is_paused()
             and self._coordinator.last_zone_fetch_ts() is not None
         )
+        reported, raw = self._trv_temperatures()
         return {
+            "trv_reported_temperature": reported,
+            "trv_raw_temperature": raw,
+            "offset_sync_min_change": self._effective_min_change(),
+            "offset_sync_max_step": max(SVC_OFFSET_MAX_STEP, self._effective_min_change()),
+            "offset_sync_interval_s": SVC_OFFSET_WRITE_INTERVAL,
             "valve_control_active": active,
             "valve_control_mode": "offset_sync",
         }
