@@ -59,6 +59,8 @@ class OffsetSyncRuntime:
     inside_temp_at_last_write: float | None = None
     # (monotonic time, value) of recent external readings, for the median and the disturbance check.
     external_samples: deque[tuple[float, float]] = field(default_factory=deque)
+    # When the current unbroken run of external readings began; no write before it fills the window.
+    external_samples_since: float | None = None
     unsub_external_sensors: list[CALLBACK_TYPE] = field(default_factory=list)
     # Set by _stop() (deactivate or discard) so late sensor callbacks and queued debounces do nothing.
     deactivated: bool = False
@@ -178,11 +180,18 @@ class OffsetSyncController:
         """Record an external reading and return the median and the span of the recent window."""
         now = time.monotonic()
         samples = self._runtime.external_samples
+        if not samples or samples[-1][0] < now - SVC_OFFSET_SENSOR_WINDOW:
+            self._runtime.external_samples_since = now
         samples.append((now, value))
         while samples[0][0] < now - SVC_OFFSET_SENSOR_WINDOW:
             samples.popleft()
         values = [v for _, v in samples]
         return median(values), max(values) - min(values)
+
+    def is_sensor_warming_up(self) -> bool:
+        """Return True until the external readings fill the window, so a start, a sensor change or a dropout never writes from a few values."""
+        since = self._runtime.external_samples_since
+        return since is None or time.monotonic() - since < SVC_OFFSET_SENSOR_WINDOW
 
     def is_paused(self) -> bool:
         """Return True when a manual-override pause window is in effect."""
@@ -326,6 +335,14 @@ class OffsetSyncController:
         if self.is_paused():
             self._log_decision(
                 trigger, outcome="skip_paused",
+                power=power, target=target, ext=external_temp,
+                trv=inside_temperature, current_offset=physics_offset,
+            )
+            return
+
+        if self.is_sensor_warming_up():
+            self._log_decision(
+                trigger, outcome="skip_external_warmup",
                 power=power, target=target, ext=external_temp,
                 trv=inside_temperature, current_offset=physics_offset,
             )
@@ -661,7 +678,8 @@ class OffsetSyncController:
         self._runtime.unsub_external_sensors.clear()
 
     def adopt_predecessor(self, previous: OffsetSyncController) -> None:
-        """Take over the settle marks of the controller this one replaces, so a reading from before its write stays unsettled."""
+        """Take over the write marks of the controller this one replaces, so its rate limit and settling still apply."""
+        self._runtime.last_offset_write_ts = previous._runtime.last_offset_write_ts
         self._runtime.zone_fetch_at_last_write = previous._runtime.zone_fetch_at_last_write
         self._runtime.inside_temp_at_last_write = previous._runtime.inside_temp_at_last_write
         _LOGGER.debug(
@@ -721,8 +739,6 @@ class OffsetSyncController:
             self._runtime.last_written_offset = (
                 float(offset_raw) if offset_raw is not None else None
             )
-            # Monotonic time resets on boot, so a restored write timestamp would block writes for the previous uptime.
-            self._runtime.last_offset_write_ts = None
             _LOGGER.debug(
                 "Offset Sync: zone %s restored last offset %s°C from storage",
                 self._zone_id, self._runtime.last_written_offset,
