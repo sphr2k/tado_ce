@@ -14,5 +14,5 @@
   "requirements": [
     "aiohomekit>=4.0.0"
   ],
-  "version": "5.0.0b3+offset.3"
+  "version": "5.0.0b3+offset.4"
 }

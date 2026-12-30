@@ -263,19 +263,17 @@ SVC_OFFSET_MIN_CHANGE: Final[float] = 0.5  # °C
 SVC_OFFSET_MIN_CHANGE_MIN: Final[float] = 0.5  # °C
 SVC_OFFSET_MIN_CHANGE_MAX: Final[float] = 3.0  # °C
 
-# Caps one write because inside_temperature can be momentarily unreliable while a zone is off.
-SVC_OFFSET_WRITE_INTERVAL: Final[float] = 120.0  # seconds, Offset Sync only
-# Every write can move the valve, so a change below SVC_OFFSET_FAST_CHANGE waits for the slow interval.
-SVC_OFFSET_FAST_CHANGE: Final[float] = 1.0  # °C
-SVC_OFFSET_SLOW_INTERVAL: Final[float] = 1200.0  # seconds
-# A reading equal to the one at the last write counts as stale only this long.
-SVC_OFFSET_SETTLE_MAX: Final[float] = 300.0  # seconds
-# With both readings this far on the same side of the target, a correction changes nothing.
-SVC_OFFSET_TARGET_MARGIN: Final[float] = 2.0  # °C
-# The external reading is the median of this window; a wider span means the sensor was touched or disturbed.
-SVC_OFFSET_SENSOR_WINDOW: Final[float] = 600.0  # seconds
-SVC_OFFSET_SENSOR_MAX_SPAN: Final[float] = 0.8  # °C
-SVC_OFFSET_MAX_STEP: Final[float] = 2.0  # °C
+# Offset Sync trims the offset slowly from the room's average error, because every write can move the valve.
+SVC_OFFSET_TRIM_WINDOW: Final[float] = 10800.0  # seconds averaged, and the shortest time between two writes
+SVC_OFFSET_TRIM_RECENT: Final[float] = 1800.0  # seconds, the latest part of the window
+SVC_OFFSET_TRIM_SAMPLE_INTERVAL: Final[float] = 60.0  # seconds
+SVC_OFFSET_TRIM_MAX_GAP: Final[float] = 600.0  # seconds without a reading before the window starts over
+SVC_OFFSET_TRIM_BAND: Final[float] = 0.4  # °C around the target without a correction
+SVC_OFFSET_TRIM_TREND: Final[float] = 0.2  # °C per hour towards the target that counts as recovering
+# Outside this demand range Tado already heats fully or not at all, so another offset cannot help.
+SVC_OFFSET_TRIM_DEMAND_MIN: Final[float] = 5.0  # %
+SVC_OFFSET_TRIM_DEMAND_MAX: Final[float] = 70.0  # %
+SVC_OFFSET_TRIM_RANGE: Final[float] = 1.5  # °C away from the offset the zone started with
 
 # The API reports temperature to 0.1°C, so a smaller difference is no change.
 SVC_OFFSET_TRV_EPSILON: Final[float] = 0.05  # °C

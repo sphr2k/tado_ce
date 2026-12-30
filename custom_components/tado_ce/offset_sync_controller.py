@@ -7,7 +7,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 import logging
-from statistics import median
+from statistics import fmean
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -18,16 +18,17 @@ from .const import (
     DEVICE_OFFSET_MIN,
     SMART_VALVE_CLOUD_RATE_LIMIT,
     SMART_VALVE_DEBOUNCE_WINDOW,
-    SVC_OFFSET_FAST_CHANGE,
-    SVC_OFFSET_MAX_STEP,
     SVC_OFFSET_MIN_CHANGE,
-    SVC_OFFSET_SENSOR_MAX_SPAN,
-    SVC_OFFSET_SENSOR_WINDOW,
-    SVC_OFFSET_SETTLE_MAX,
-    SVC_OFFSET_SLOW_INTERVAL,
-    SVC_OFFSET_TARGET_MARGIN,
+    SVC_OFFSET_TRIM_BAND,
+    SVC_OFFSET_TRIM_DEMAND_MAX,
+    SVC_OFFSET_TRIM_DEMAND_MIN,
+    SVC_OFFSET_TRIM_MAX_GAP,
+    SVC_OFFSET_TRIM_RANGE,
+    SVC_OFFSET_TRIM_RECENT,
+    SVC_OFFSET_TRIM_SAMPLE_INTERVAL,
+    SVC_OFFSET_TRIM_TREND,
+    SVC_OFFSET_TRIM_WINDOW,
     SVC_OFFSET_TRV_EPSILON,
-    SVC_OFFSET_WRITE_INTERVAL,
 )
 
 if TYPE_CHECKING:
@@ -57,10 +58,14 @@ class OffsetSyncRuntime:
     zone_fetch_at_last_write: datetime | None = None
     # inside_temperature at the last write; a newer epoch alone doesn't prove this zone's reading refreshed.
     inside_temp_at_last_write: float | None = None
-    # (monotonic time, value) of recent external readings, for the median and the disturbance check.
-    external_samples: deque[tuple[float, float]] = field(default_factory=deque)
-    # When the current unbroken run of external readings began; no write before it fills the window.
-    external_samples_since: float | None = None
+    # (monotonic time, room temperature, heating demand) since the window last started over.
+    samples: deque[tuple[float, float, float]] = field(default_factory=deque)
+    samples_since: float | None = None
+    samples_target: float | None = None
+    # The offset this zone started with; corrections stay within SVC_OFFSET_TRIM_RANGE of it.
+    trim_base: float | None = None
+    # Why the last evaluation did or did not change the offset, for the climate attributes.
+    trim: TrimDecision | None = None
     unsub_external_sensors: list[CALLBACK_TYPE] = field(default_factory=list)
     # Set by _stop() (deactivate or discard) so late sensor callbacks and queued debounces do nothing.
     deactivated: bool = False
@@ -69,15 +74,18 @@ class OffsetSyncRuntime:
 
 
 @dataclass(frozen=True)
-class OffsetCalc:
-    """Result of calculate_desired_offset: the clamped value and which device limit, if any, the raw value overshot."""
+class TrimDecision:
+    """Outcome of decide_trim, with the averages it was based on; offset is set only when a write is due."""
 
-    value: float
-    clamp_direction: str
+    status: str
+    offset: float | None = None
+    room_mean: float | None = None
+    demand_mean: float | None = None
+    trend: float | None = None
 
 
 class OffsetSyncController:
-    """Per-zone offset sync controller that writes device offsets to match the external sensor."""
+    """Per-zone controller that slowly trims the device offset until the room reaches the target on average."""
 
     def __init__(
         self,
@@ -113,47 +121,65 @@ class OffsetSyncController:
         """Return the zone ID this controller manages."""
         return self._zone_id
 
-    @staticmethod
-    def calculate_desired_offset(
-        inside_temperature: float,
-        current_device_offset: float,
-        external_temp: float,
-        max_step: float,
-    ) -> OffsetCalc:
-        """Return the offset that would make Tado show external_temp, stepped by at most max_step and clamped to the device limits."""
-        trv_raw = inside_temperature - current_device_offset
-        raw_desired = external_temp - trv_raw
-        stepped = max(
-            current_device_offset - max_step,
-            min(raw_desired, current_device_offset + max_step),
-        )
-        clamped = round(max(DEVICE_OFFSET_MIN, min(stepped, DEVICE_OFFSET_MAX)), 1)
+    def restart_window(self) -> None:
+        """Forget the collected samples, so the next correction waits a full window."""
+        self._runtime.samples.clear()
+        self._runtime.samples_since = None
 
-        if raw_desired > DEVICE_OFFSET_MAX:
-            direction = "hit_max"
-        elif raw_desired < DEVICE_OFFSET_MIN:
-            direction = "hit_min"
-        else:
-            direction = "none"
+    def add_sample(self, target: float, room: float, demand: float) -> None:
+        """Record at most one sample a minute, starting over on a new target or after a gap."""
+        now = time.monotonic()
+        runtime = self._runtime
+        samples = runtime.samples
+        if target != runtime.samples_target or (samples and now - samples[-1][0] > SVC_OFFSET_TRIM_MAX_GAP):
+            self.restart_window()
+            runtime.samples_target = target
+        if samples and now - samples[-1][0] < SVC_OFFSET_TRIM_SAMPLE_INTERVAL:
+            return
+        if runtime.samples_since is None:
+            runtime.samples_since = now
+        samples.append((now, room, demand))
+        while samples[0][0] < now - SVC_OFFSET_TRIM_WINDOW:
+            samples.popleft()
 
-        return OffsetCalc(value=clamped, clamp_direction=direction)
+    def decide_trim(self, target: float, offset: float, base: float, step: float) -> TrimDecision:
+        """Return one step towards the target when the room stayed off it for the whole window and another offset can help."""
+        now = time.monotonic()
+        samples = self._runtime.samples
+        since = self._runtime.samples_since
+        if since is None or now - since < SVC_OFFSET_TRIM_WINDOW:
+            return TrimDecision("collecting")
 
-    @staticmethod
-    def should_write(
-        desired_offset: float,
-        current_offset: float,
-        min_change: float = SVC_OFFSET_MIN_CHANGE,
-    ) -> bool:
-        """Return True when the desired offset differs enough to warrant a write."""
-        return round(abs(desired_offset - current_offset), 6) >= min_change
+        recent = [s for s in samples if s[0] >= now - SVC_OFFSET_TRIM_RECENT]
+        hour_ago = [s for s in samples if 0 <= now - 3600 - s[0] <= SVC_OFFSET_TRIM_RECENT]
+        if not recent or not hour_ago:
+            return TrimDecision("collecting")
+        room_mean = fmean(s[1] for s in samples)
+        room_recent = fmean(s[1] for s in recent)
+        demand_mean = fmean(s[2] for s in samples)
+        demand_recent = fmean(s[2] for s in recent)
+        trend = room_recent - fmean(s[1] for s in hour_ago)
 
-    @staticmethod
-    def is_far_from_target(target: float | None, inside_temperature: float, external_temp: float) -> bool:
-        """Return True when both readings are well above, or both well below, the target, so an offset write would only wake the valve."""
-        if target is None:
-            return False
-        low, high = sorted((inside_temperature, external_temp))
-        return low >= target + SVC_OFFSET_TARGET_MARGIN or high <= target - SVC_OFFSET_TARGET_MARGIN
+        def decision(status: str, new_offset: float | None = None) -> TrimDecision:
+            return TrimDecision(status, new_offset, round(room_mean, 2), round(demand_mean), round(trend, 2))
+
+        if max(room_mean, room_recent) < target - SVC_OFFSET_TRIM_BAND:
+            if trend >= SVC_OFFSET_TRIM_TREND:
+                return decision("recovering")
+            if max(demand_mean, demand_recent) >= SVC_OFFSET_TRIM_DEMAND_MAX:
+                return decision("not_enough_heat")
+            new_offset = round(offset - step, 1)
+            return decision("limit") if new_offset < max(DEVICE_OFFSET_MIN, base - SVC_OFFSET_TRIM_RANGE) else decision("lower", new_offset)
+
+        if min(room_mean, room_recent) > target + SVC_OFFSET_TRIM_BAND:
+            if trend <= -SVC_OFFSET_TRIM_TREND:
+                return decision("recovering")
+            if min(demand_mean, demand_recent) <= SVC_OFFSET_TRIM_DEMAND_MIN:
+                return decision("not_heating")
+            new_offset = round(offset + step, 1)
+            return decision("limit") if new_offset > min(DEVICE_OFFSET_MAX, base + SVC_OFFSET_TRIM_RANGE) else decision("raise", new_offset)
+
+        return decision("on_target")
 
     def _log_decision(self, trigger: str, outcome: str, **fields: Any) -> None:
         if not _LOGGER.isEnabledFor(logging.DEBUG):
@@ -167,31 +193,6 @@ class OffsetSyncController:
             else:
                 parts.append(f"{key}={value}")
         _LOGGER.debug("Offset Sync decision: %s", " ".join(parts))
-
-    def is_rate_limited(self, change: float) -> bool:
-        """Return True while a write must wait: briefly for a large change, much longer for a small one, since each write can move the valve."""
-        last_ts = self._runtime.last_offset_write_ts
-        if last_ts is None:
-            return False
-        interval = SVC_OFFSET_WRITE_INTERVAL if change >= SVC_OFFSET_FAST_CHANGE else SVC_OFFSET_SLOW_INTERVAL
-        return (time.monotonic() - last_ts) < interval
-
-    def add_external_sample(self, value: float) -> tuple[float, float]:
-        """Record an external reading and return the median and the span of the recent window."""
-        now = time.monotonic()
-        samples = self._runtime.external_samples
-        if not samples or samples[-1][0] < now - SVC_OFFSET_SENSOR_WINDOW:
-            self._runtime.external_samples_since = now
-        samples.append((now, value))
-        while samples[0][0] < now - SVC_OFFSET_SENSOR_WINDOW:
-            samples.popleft()
-        values = [v for _, v in samples]
-        return median(values), max(values) - min(values)
-
-    def is_sensor_warming_up(self) -> bool:
-        """Return True until the external readings fill the window, so a start, a sensor change or a dropout never writes from a few values."""
-        since = self._runtime.external_samples_since
-        return since is None or time.monotonic() - since < SVC_OFFSET_SENSOR_WINDOW
 
     def is_paused(self) -> bool:
         """Return True when a manual-override pause window is in effect."""
@@ -207,14 +208,7 @@ class OffsetSyncController:
             return False
 
         last_seen = self._runtime.inside_temp_at_last_write
-        last_ts = self._runtime.last_offset_write_ts
-        # An equal reading long after the write is a coincidence, not a stale value.
-        if (
-            last_seen is not None
-            and last_ts is not None
-            and time.monotonic() - last_ts < SVC_OFFSET_SETTLE_MAX
-            and abs(inside_temperature - last_seen) < SVC_OFFSET_TRV_EPSILON
-        ):
+        if last_seen is not None and abs(inside_temperature - last_seen) < SVC_OFFSET_TRV_EPSILON:
             return True
 
         current = self._coordinator.last_zone_fetch_ts()
@@ -229,6 +223,10 @@ class OffsetSyncController:
     def on_external_offset_write(self) -> None:
         """Pause sync for one rate-limit window after an external offset write."""
         self._runtime.paused_until_ts = time.monotonic() + _EXTERNAL_WRITE_PAUSE
+        # A manual offset is the new starting point; the caller has already put it in the offsets cache.
+        self._runtime.last_written_offset = None
+        self._runtime.trim_base = None
+        self.restart_window()
         _LOGGER.info(
             "Offset Sync: zone %s paused for %ss after manual offset write, "
             "will resume sync once the pause window expires",
@@ -322,145 +320,66 @@ class OffsetSyncController:
                 power=power, target=target, trv=inside_temperature,
             )
             return
-        external_temp, external_span = self.add_external_sample(external_temp)
+        demand = ((zone_data.get("activityDataPoints") or {}).get("heatingPower") or {}).get("percentage")
+        if power != "ON" or target is None or demand is None:
+            self.restart_window()
+            self._runtime.trim = TrimDecision("not_heating")
+            self._log_decision(trigger, outcome="skip_not_heating", power=power, target=target)
+            return
+        self.add_sample(float(target), external_temp, float(demand))
 
-        # Physics and the write decision must use the same offset, so prefer last_written_offset and use the drift cache only before the first write.
-        cached_offset = self._read_cached_offset()
-        physics_offset = (
+        # Prefer last_written_offset and use the drift cache only before the first write.
+        current_offset = (
             self._runtime.last_written_offset
             if self._runtime.last_written_offset is not None
-            else cached_offset
+            else self._read_cached_offset()
         )
 
         if self.is_paused():
-            self._log_decision(
-                trigger, outcome="skip_paused",
-                power=power, target=target, ext=external_temp,
-                trv=inside_temperature, current_offset=physics_offset,
-            )
+            self._log_decision(trigger, outcome="skip_paused", current_offset=current_offset)
             return
 
-        if self.is_sensor_warming_up():
-            self._log_decision(
-                trigger, outcome="skip_external_warmup",
-                power=power, target=target, ext=external_temp,
-                trv=inside_temperature, current_offset=physics_offset,
-            )
-            return
-
-        if external_span > SVC_OFFSET_SENSOR_MAX_SPAN:
-            self._log_decision(
-                trigger, outcome="skip_external_unstable",
-                power=power, target=target, ext=external_temp, span=external_span,
-                trv=inside_temperature, current_offset=physics_offset,
-            )
-            return
-
-        if self.is_far_from_target(target, inside_temperature, external_temp):
-            self._log_decision(
-                trigger, outcome="skip_far_from_target",
-                power=power, target=target, ext=external_temp,
-                trv=inside_temperature, current_offset=physics_offset,
-            )
-            return
-
-        min_change = self._effective_min_change()
-        # Never smaller than min_change, or should_write's threshold becomes unreachable.
-        max_step = max(SVC_OFFSET_MAX_STEP, min_change)
-
-        calc = self.calculate_desired_offset(
-            inside_temperature, physics_offset, external_temp, max_step,
+        if self._runtime.trim_base is None:
+            self._runtime.trim_base = current_offset
+        trim = self.decide_trim(
+            float(target), current_offset, self._runtime.trim_base, self._effective_min_change(),
         )
-        desired_offset = calc.value
-        effective_current = physics_offset
-
-        if not self.should_write(desired_offset, effective_current, min_change):
-            self._log_decision(
-                trigger, outcome="eval_no_write",
-                power=power, target=target, ext=external_temp,
-                trv=inside_temperature, current_offset=physics_offset,
-                last_written=self._runtime.last_written_offset,
-                desired=desired_offset, min_change=min_change,
-                clamp=calc.clamp_direction,
-            )
-            return
-
-        if self.is_settling(inside_temperature):
-            self._log_decision(
-                trigger, outcome="skip_settling",
-                power=power, target=target, ext=external_temp,
-                trv=inside_temperature, current_offset=physics_offset,
-                last_written=self._runtime.last_written_offset,
-                desired=desired_offset, min_change=min_change,
-                clamp=calc.clamp_direction,
-            )
+        self._runtime.trim = trim
+        fields = {
+            "target": target, "ext": external_temp, "trv": inside_temperature,
+            "current_offset": current_offset, "desired": trim.offset,
+            "room_mean": trim.room_mean, "demand_mean": trim.demand_mean, "trend": trim.trend,
+        }
+        if trim.offset is None:
+            self._log_decision(trigger, outcome=trim.status, **fields)
             return
 
         if self.is_quiet_hours():
-            self._log_decision(
-                trigger, outcome="skip_quiet_hours",
-                power=power, target=target, ext=external_temp,
-                trv=inside_temperature, current_offset=physics_offset,
-                last_written=self._runtime.last_written_offset,
-                desired=desired_offset, min_change=min_change,
-                clamp=calc.clamp_direction,
-            )
-            return
-
-        if self.is_rate_limited(round(abs(desired_offset - effective_current), 6)):
-            self._log_decision(
-                trigger, outcome="eval_rate_limited",
-                power=power, target=target, ext=external_temp,
-                trv=inside_temperature, current_offset=physics_offset,
-                last_written=self._runtime.last_written_offset,
-                desired=desired_offset, min_change=min_change,
-                clamp=calc.clamp_direction,
-            )
+            self._log_decision(trigger, outcome="skip_quiet_hours", **fields)
             return
 
         if self._coordinator.is_cloud_backoff_active():
-            self._log_decision(
-                trigger, outcome="eval_backoff_held",
-                power=power, target=target, ext=external_temp,
-                trv=inside_temperature, current_offset=physics_offset,
-                last_written=self._runtime.last_written_offset,
-                desired=desired_offset, min_change=min_change,
-                clamp=calc.clamp_direction,
-            )
+            self._log_decision(trigger, outcome="eval_backoff_held", **fields)
             return
 
-        # One write per device plus the readback; a held write leaves the offset alone until the next sensor change.
+        # One write per device plus the readback.
         if self._coordinator.is_quota_spend_held(len(self._get_zone_device_serials()) + 1):
-            self._log_decision(
-                trigger, outcome="eval_reserve_held",
-                power=power, target=target, ext=external_temp,
-                trv=inside_temperature, current_offset=physics_offset,
-                last_written=self._runtime.last_written_offset,
-                desired=desired_offset, min_change=min_change,
-                clamp=calc.clamp_direction,
-            )
+            self._log_decision(trigger, outcome="eval_reserve_held", **fields)
             return
 
-        self._log_decision(
-            trigger, outcome="eval_write_attempt",
-            power=power, target=target, ext=external_temp,
-            trv=inside_temperature, current_offset=physics_offset,
-            last_written=self._runtime.last_written_offset,
-            desired=desired_offset, min_change=min_change,
-            clamp=calc.clamp_direction,
-        )
+        self._log_decision(trigger, outcome="eval_write_attempt", **fields)
+        # Before the write, so a failed one also waits a full window instead of retrying on every poll.
+        self.restart_window()
 
         try:
-            await self._async_write_offset(
-                desired_offset, inside_temperature, calc.clamp_direction,
-            )
+            await self._async_write_offset(trim.offset, inside_temperature)
         except (TadoAuthError, TadoRateLimitError, TadoBlockedError) as e:
             from .error_dispatch import handle_background_write_error
 
             handle_background_write_error(
                 e, self._coordinator.config_entry, self._hass,
                 f"Offset Sync: zone {self._zone_id} write failed, "
-                "starting recovery; will retry on next sensor change",
+                "starting recovery; will retry after the next full window",
             )
 
     async def _async_write_offset(
@@ -678,8 +597,7 @@ class OffsetSyncController:
         self._runtime.unsub_external_sensors.clear()
 
     def adopt_predecessor(self, previous: OffsetSyncController) -> None:
-        """Take over the write marks of the controller this one replaces, so its rate limit and settling still apply."""
-        self._runtime.last_offset_write_ts = previous._runtime.last_offset_write_ts
+        """Take over the settle marks of the controller this one replaces, so a reading from before its write stays unsettled."""
         self._runtime.zone_fetch_at_last_write = previous._runtime.zone_fetch_at_last_write
         self._runtime.inside_temp_at_last_write = previous._runtime.inside_temp_at_last_write
         _LOGGER.debug(
@@ -715,6 +633,7 @@ class OffsetSyncController:
             return
         state_dict: dict[str, float | None] = {
             "last_written_offset": self._runtime.last_written_offset,
+            "trim_base": self._runtime.trim_base,
         }
         await self._zcm.async_set_zone_value(
             self._zone_id, "offset_sync_state", state_dict,
@@ -739,6 +658,8 @@ class OffsetSyncController:
             self._runtime.last_written_offset = (
                 float(offset_raw) if offset_raw is not None else None
             )
+            base_raw = raw.get("trim_base")
+            self._runtime.trim_base = float(base_raw) if base_raw is not None else None
             _LOGGER.debug(
                 "Offset Sync: zone %s restored last offset %s°C from storage",
                 self._zone_id, self._runtime.last_written_offset,
@@ -802,7 +723,7 @@ class OffsetSyncController:
         )
 
     def _effective_min_change(self) -> float:
-        """Return the configured write threshold."""
+        """Return the configured minimum change, which is also the size of one step."""
         config = self._zcm.get_zone_config(self._zone_id)
         return float(config.get("svc_offset_min_change", SVC_OFFSET_MIN_CHANGE))
 
@@ -832,13 +753,15 @@ class OffsetSyncController:
             and self._coordinator.last_zone_fetch_ts() is not None
         )
         reported, raw = self._trv_temperatures()
+        trim = self._runtime.trim
         return {
             "trv_reported_temperature": reported,
             "trv_raw_temperature": raw,
-            "offset_sync_min_change": self._effective_min_change(),
-            "offset_sync_max_step": max(SVC_OFFSET_MAX_STEP, self._effective_min_change()),
-            "offset_sync_interval_s": SVC_OFFSET_SLOW_INTERVAL,
-            "offset_sync_fast_change": SVC_OFFSET_FAST_CHANGE,
+            "offset_sync_step": self._effective_min_change(),
+            "offset_sync_status": trim.status if trim else "collecting",
+            "offset_sync_room_mean": trim.room_mean if trim else None,
+            "offset_sync_demand_mean": trim.demand_mean if trim else None,
+            "offset_sync_trend": trim.trend if trim else None,
             "valve_control_active": active,
             "valve_control_mode": "offset_sync",
         }
