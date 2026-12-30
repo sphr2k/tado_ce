@@ -36,6 +36,8 @@ from .zone_signals import fresher_than
 _LOGGER = logging.getLogger(__name__)
 
 _EXTERNAL_WRITE_PAUSE: float = SMART_VALVE_CLOUD_RATE_LIMIT
+# Beyond this distance from the target, in Celsius, a corrected reading would not change what the valve does.
+_TARGET_FAR_MARGIN: float = 2.0
 
 
 @dataclass
@@ -134,6 +136,14 @@ class OffsetSyncController:
     ) -> bool:
         """Return True when the desired offset differs enough to warrant a write."""
         return round(abs(desired_offset - current_offset), 6) >= min_change
+
+    @staticmethod
+    def is_far_from_target(target: float | None, inside_temperature: float, external_temp: float) -> bool:
+        """Return True when both readings are well above, or both well below, the target, so an offset write would only wake the valve."""
+        if target is None:
+            return False
+        low, high = sorted((inside_temperature, external_temp))
+        return low >= target + _TARGET_FAR_MARGIN or high <= target - _TARGET_FAR_MARGIN
 
     def _log_decision(self, trigger: str, outcome: str, **fields: Any) -> None:
         if not _LOGGER.isEnabledFor(logging.DEBUG):
@@ -289,6 +299,14 @@ class OffsetSyncController:
         if self.is_paused():
             self._log_decision(
                 trigger, outcome="skip_paused",
+                power=power, target=target, ext=external_temp,
+                trv=inside_temperature, current_offset=physics_offset,
+            )
+            return
+
+        if self.is_far_from_target(target, inside_temperature, external_temp):
+            self._log_decision(
+                trigger, outcome="skip_far_from_target",
                 power=power, target=target, ext=external_temp,
                 trv=inside_temperature, current_offset=physics_offset,
             )
